@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""claude-peek - inspect progress of a running or finished Claude Code session.
+
+Usage:
+    claude-peek [-n N] [-p CWD] [session-id|jsonl-path|latest]
+
+Reads Claude Code's live session JSONL under ~/.claude/projects/<encoded-cwd>/
+without waiting on or interrupting the running turn. Mirrors pi-peek:
+state, model, model turns, tool calls, token counts, in-flight tool call(s)
+with a 5-min silence warning, last N tool calls, and session file path.
+"""
+
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+
+
+def encode_cwd(cwd):
+    return os.path.abspath(cwd).replace("/", "-")
+
+
+def find_session_file(target, cwd):
+    if target and os.path.isfile(target):
+        return target
+    projects_root = os.path.expanduser("~/.claude/projects")
+    if target and target != "latest":
+        # Exact or prefix match across current project first, then all projects.
+        proj_dir = os.path.join(projects_root, encode_cwd(cwd))
+        for base in (proj_dir, projects_root):
+            pattern = (
+                os.path.join(base, target + "*.jsonl")
+                if base == proj_dir
+                else os.path.join(base, "*", target + "*.jsonl")
+            )
+            matches = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+            if matches:
+                return matches[0]
+        return None
+    # Default / "latest": newest session in cwd project, else newest anywhere.
+    proj_dir = os.path.join(projects_root, encode_cwd(cwd))
+    matches = sorted(
+        glob.glob(os.path.join(proj_dir, "*.jsonl")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    if matches:
+        return matches[0]
+    all_matches = sorted(
+        glob.glob(os.path.join(projects_root, "*", "*.jsonl")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    return all_matches[0] if all_matches else None
+
+
+def find_live_claude_pids():
+    """Return list of (pid, start_epoch_or_None) for running claude CLI processes."""
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+        if not argv:
+            continue
+        exe = os.path.basename(argv[0])
+        if exe == "claude" or (len(argv) > 1 and os.path.basename(argv[1]) == "claude"):
+            try:
+                st = os.stat(f"/proc/{pid}")
+                pids.append((pid, st.st_mtime))
+            except OSError:
+                pids.append((pid, None))
+    return pids
+
+
+def format_call(name, inp):
+    if not isinstance(inp, dict):
+        arg = str(inp)
+    else:
+        for key in ("command", "file_path", "path", "pattern", "query", "url", "description"):
+            if key in inp and inp[key]:
+                arg = str(inp[key])
+                break
+        else:
+            arg = json.dumps(inp, ensure_ascii=True)
+    arg = " ".join(arg.split())
+    if len(arg) > 140:
+        arg = arg[:137] + "..."
+    return f"{name} {arg}" if arg else name
+
+
+def human_size(nbytes):
+    for unit in ("B", "K", "M", "G"):
+        if nbytes < 1024 or unit == "G":
+            return f"{nbytes:.0f}{unit}" if unit == "B" else f"{nbytes:.1f}{unit}"
+        nbytes /= 1024.0
+    return f"{nbytes:.1f}G"
+
+
+def parse_session(path):
+    model = None
+    session_id = os.path.splitext(os.path.basename(path))[0]
+    prompts = 0
+    # Track usage by message.id so streamed partial assistant lines are not double-counted.
+    usage_by_msg = {}
+    tool_calls = []
+    tool_by_id = {}
+    ended_ids = set()
+    error_ids = set()
+    last_stop_reason = None
+    last_text = ""
+    first_ts = None
+
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # tolerate half-written tail line
+            if first_ts is None and ev.get("timestamp"):
+                first_ts = ev["timestamp"]
+            ev_type = ev.get("type")
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+            if ev_type == "user":
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    prompts += 1
+                elif isinstance(content, list):
+                    saw_result = False
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "tool_result":
+                            tid = item.get("tool_use_id")
+                            if tid:
+                                ended_ids.add(tid)
+                                if item.get("is_error"):
+                                    error_ids.add(tid)
+                            saw_result = True
+                    if not saw_result:
+                        prompts += 1
+            elif ev_type == "assistant":
+                if msg.get("model"):
+                    model = msg["model"]
+                if msg.get("stop_reason") is not None:
+                    last_stop_reason = msg["stop_reason"]
+                mid = msg.get("id")
+                usage = msg.get("usage")
+                if mid and isinstance(usage, dict):
+                    usage_by_msg[mid] = usage
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for item in content:
+                        if not isinstance(item, dict):
+                            continue
+                        itype = item.get("type")
+                        if itype == "tool_use":
+                            tid = item.get("id")
+                            if tid and tid not in tool_by_id:
+                                rec = {
+                                    "id": tid,
+                                    "name": item.get("name", "?"),
+                                    "input": item.get("input"),
+                                }
+                                tool_by_id[tid] = rec
+                                tool_calls.append(rec)
+                        elif itype == "text":
+                            txt = (item.get("text") or "").strip()
+                            if txt:
+                                last_text = txt
+
+    in_tok = sum(u.get("input_tokens") or 0 for u in usage_by_msg.values())
+    out_tok = sum(u.get("output_tokens") or 0 for u in usage_by_msg.values())
+    cache_read = sum(u.get("cache_read_input_tokens") or 0 for u in usage_by_msg.values())
+    cache_create = sum(u.get("cache_creation_input_tokens") or 0 for u in usage_by_msg.values())
+    think_tok = sum(
+        (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
+        for u in usage_by_msg.values()
+    )
+    pending = [tc for tc in tool_calls if tc["id"] not in ended_ids]
+
+    return {
+        "session_id": session_id,
+        "model": model or "unknown",
+        "prompts": prompts,
+        "turns": len(usage_by_msg),
+        "tool_calls": tool_calls,
+        "pending": pending,
+        "error_ids": error_ids,
+        "last_stop_reason": last_stop_reason,
+        "last_text": last_text,
+        "in_tok": in_tok,
+        "out_tok": out_tok,
+        "think_tok": think_tok,
+        "cache_read": cache_read,
+        "cache_create": cache_create,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Peek at a Claude Code session JSONL.")
+    parser.add_argument("-n", type=int, default=8, help="Number of recent tool calls to show (default 8)")
+    parser.add_argument("-p", "--cwd", default=os.getcwd(), help="Workspace path to scope project lookup")
+    parser.add_argument("target", nargs="?", default="latest", help="Session ID/prefix, JSONL path, or 'latest'")
+    args = parser.parse_args()
+
+    path = find_session_file(args.target, args.cwd)
+    if not path:
+        print(f"no claude session found for {args.target!r} (cwd={args.cwd})", file=sys.stderr)
+        return 1
+
+    st = os.stat(path)
+    now = time.time()
+    quiet = max(0, int(now - st.st_mtime))
+    info = parse_session(path)
+    live_pids = find_live_claude_pids()
+
+    if info["last_stop_reason"] == "end_turn" and not info["pending"] and quiet > 5:
+        state = "finished"
+    elif live_pids and (info["pending"] or info["last_stop_reason"] != "end_turn" or quiet <= 30):
+        # Age from oldest live claude pid if available
+        starts = [s for _, s in live_pids if s is not None]
+        age_m = int((now - min(starts)) // 60) if starts else 0
+        state = f"running {age_m}m (pids={','.join(str(p) for p, _ in live_pids)})"
+    elif info["last_stop_reason"] == "end_turn" and not info["pending"]:
+        state = "finished"
+    else:
+        state = "stopped/ended (no live claude process)"
+
+    print(
+        f"{state} [{info['model']}] - {info['prompts']} prompts, "
+        f"{info['turns']} model turns, {len(info['tool_calls'])} tool calls, "
+        f"in {info['in_tok']} out {info['out_tok']} think {info['think_tok']} "
+        f"cache_r {info['cache_read']} cache_w {info['cache_create']} tok"
+    )
+    if state.startswith("running") and info["pending"]:
+        for tc in info["pending"]:
+            warn = " - WARNING: no output for over 5 min" if quiet > 300 else ""
+            print(f"  in flight: {format_call(tc['name'], tc['input'])} (log quiet {quiet}s){warn}")
+    if args.n > 0 and info["tool_calls"]:
+        for tc in info["tool_calls"][-args.n:]:
+            tag = "[ERR] " if tc["id"] in info["error_ids"] else ""
+            print(f"  {tag}{format_call(tc['name'], tc['input'])}")
+    if info["last_text"]:
+        snippet = " ".join(info["last_text"].split())
+        if len(snippet) > 160:
+            snippet = snippet[:157] + "..."
+        print(f"  last text: {snippet}")
+    print(f"  log: {path} ({human_size(st.st_size)}, last write {quiet}s ago)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

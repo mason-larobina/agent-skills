@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# pi-lane start <lane> <base-worktree> <brief.md>   cut /worktree/<lane> from the base's branch, run the brief + mc8-rules.md
+# pi-lane land  <lane> <base-worktree> [bazel test targets...]   rebase onto base, test, ff-merge, clean
+set -euo pipefail
+here=$(dirname "$(readlink -f "$0")")
+cmd=$1 lane=$2 base=$3; shift 3
+wt=/worktree/$lane
+case $cmd in
+  start)
+    brief=$1
+    branch=$(git -C "$base" rev-parse --abbrev-ref HEAD)
+    git -C "$base" worktree add -q "$wt" -b "$lane" "$branch"
+    full=$(mktemp /tmp/pi-sessions/brief-$lane.XXXX.md 2>/dev/null || mktemp)
+    { echo "You are in a fresh git worktree at $wt (branch $lane)."; echo; cat "$brief" "$here/mc8-rules.md"; } > "$full"
+    exec "$here/pi-turn" -f "$full" "$lane" "$wt"
+    ;;
+  land)
+    [ -z "$(git -C "$wt" status --porcelain)" ] || { echo "lane dirty"; git -C "$wt" status --short | head; exit 1; }
+    git -C "$wt" rebase -q "$(git -C "$base" rev-parse --abbrev-ref HEAD)"
+    if [ $# -gt 0 ]; then
+      out=$(cd "$wt" && timeout 1500 ./run test "$@" 2>&1 | grep -E "FAIL|PASSED|error:" | cut -c1-200 | head -30 || true)
+      echo "$out"
+      if echo "$out" | grep -qE "FAIL|error:" || ! echo "$out" | grep -q PASSED; then echo "tests failed; not merged"; exit 1; fi
+    fi
+    git -C "$base" merge -q --ff-only "$lane"
+    git -C "$base" log --oneline | head -3
+    "$here/pi-clean" -f "$lane" | tail -1
+    ;;
+  *) echo "usage: pi-lane start|land <lane> <base-worktree> ..."; exit 2;;
+esac

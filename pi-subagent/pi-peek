@@ -1,0 +1,45 @@
+#!/bin/bash
+# pi-peek - progress of a pi-turn session, running or finished, without waiting on it.
+# usage: pi-peek [-n N] <session-id>
+# First line: state (running Nm / finished / exited rc=N / killed), this turn's model turns, tool calls,
+# tokens and cost, then the whole session's prompts, model turns and cost (a session spans every pi-turn
+# on that id). Then the tool call in flight, if any, with a warning once nothing is written for 5 min,
+# the last N tool calls of this turn, and the log paths.
+n=8
+while getopts n: o; do case $o in n) n=$OPTARG;; *) exit 2;; esac; done
+shift $((OPTIND-1))
+sid=${1:?session-id}; dir=/tmp/pi-sessions; log=$dir/$sid.last.jsonl
+pidf=$dir/$sid.pid; rcf=$dir/$sid.rc
+[ -f "$log" ] || { echo "no log for $sid ($log)" >&2; exit 1; }
+sess=$(ls -t "$dir"/[0-9]*Z_"$sid".jsonl 2>/dev/null | head -1)
+now=$(date +%s); quiet=$(( now - $(stat -c %Y "$log") ))
+# State from pi-turn's .pid/.rc; sessions from before those existed fall back to the log's agent_end.
+if [ -f "$rcf" ]; then rc=$(<"$rcf"); [ "$rc" = 0 ] && state=finished || state="exited rc=$rc"
+elif [ -f "$pidf" ] && grep -qa pi-turn "/proc/$(<"$pidf")/cmdline" 2>/dev/null; then
+  state="running $(( (now - $(stat -c %Y "$pidf")) / 60 ))m"
+elif [ -f "$pidf" ]; then state="killed (pi-turn gone, no exit code)"
+elif grep -q '"type":"agent_end"' "$log"; then state=finished
+else state="ended without agent_end (killed or crashed)"; fi
+# Whole-session totals from the session file: usage sits on each assistant message.
+total=
+[ -n "$sess" ] && total=$(jq -rs '
+  [.[] | select(.type=="message")] as $m
+  | ($m | map(select(.message.role=="assistant") | .message.usage)) as $u
+  | "session: \($m | map(select(.message.role=="user")) | length) prompts, \($u|length) model turns, "
+    + "$\((($u|map(.cost.total)|add // 0) * 1000 | round) / 1000)"' "$sess" 2>/dev/null)
+# Skip streaming deltas; fromjson? tolerates a half-written last line.
+grep -v '"type":"message_update"' "$log" | jq -Rrs --argjson n "$n" --arg state "$state" --arg total "$total" --argjson quiet "$quiet" '
+  def call: "\(.toolName) \(.args | if .command then .command elif .path then .path else tostring end | gsub("\n";" ") | .[0:140])";
+  [split("\n")[] | fromjson? ] as $e
+  | ($e | map(select(.type=="message_end" and .message.role=="assistant") | .message.usage)) as $u
+  | ($e | map(select(.type=="tool_execution_start"))) as $t
+  | ($e | map(select(.type=="tool_execution_end") | .toolCallId)) as $ended
+  | ($t | map(select(.toolCallId as $id | $ended | index($id) | not))) as $pending
+  | "\($state) - turn: \($u|length) model turns, \($t|length) tool calls, "
+    + "in \($u|map(.input)|add // 0) out \($u|map(.output)|add // 0) cache \($u|map(.cacheRead)|add // 0) tok, "
+    + "$\((($u|map(.cost.total)|add // 0) * 1000 | round) / 1000)"
+    + (if $total != "" then "; \($total)" else "" end),
+    (if ($state | startswith("running")) then $pending[] | "  in flight: \(call) (log quiet \($quiet)s)"
+       + (if $quiet > 300 then " - WARNING: no output for over 5 min" else "" end) else empty end),
+    (if $n > 0 then $t[-$n:][] | "  \(call)" else empty end)'
+echo "  log: $log ($(du -h "$log" | cut -f1), last write ${quiet}s ago)${sess:+; session: $sess}"

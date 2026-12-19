@@ -1,0 +1,235 @@
+---
+name: skim-docs
+description: >-
+  Portable workflow for using skim-cli to maintain skim-readable as-built design
+  docs, sub-linear doc/comment budget presubmits (.skim.toml), rapid code/doc
+  scouting, pre-fold finishing passes, and a compact trigger-activated AGENTS.md
+  + agents/ operating manual. Use when bootstrapping a repository for
+  agent-friendly documentation, auditing or writing DESIGN.md files, shrinking
+  AGENTS.md into routed operating docs, configuring skim --check presubmits, or
+  running a pre-merge doc finishing pass.
+---
+
+# Skim-Driven As-Built Docs and Routed Operating Manuals
+
+Use `skim` (`skim-cli`) to make a repository's architecture, contracts, and agent
+rules rapidly discoverable without bloated `AGENTS.md` files or drifting prose.
+The system has five interlocking parts:
+
+1. **Skim-readable design docs** whose `#`/`##` headings and blockquotes form a
+   complete index (`skim <doc>`).
+2. **Rapid scouting** using `skim` for structure before opening full files.
+3. **Pre-fold finishing passes** so worktrees iterate fast and docs catch up
+   once, right before merging to `main`.
+4. **Presubmit budget & health gates** via `.skim.toml` (`skim --check`) plus
+   structural/reference/steady-state lints.
+5. **Trigger-activated `AGENTS.md` + `agents/`** so agents load only the rules
+   relevant to their current action, kept compact by mechanical caps.
+
+Templates live in [templates.md](./references/templates.md). A drop-in portable
+gate script lives in [skim-gate.sh](./scripts/skim-gate.sh).
+
+---
+
+## 1. Prerequisites
+
+Verify `skim` is on `PATH` and check supported grammars:
+
+```sh
+command -v skim
+skim --list-languages
+```
+
+`skim` discovers `.skim.toml` by walking upward from the current working
+directory to the `.git` root. Run tree-wide checks from the repository root.
+
+---
+
+## 2. Scouting Code and Docs with `skim`
+
+Use `skim` for structural shape before falling back to `rg` or reading full
+files:
+
+| Goal | Command |
+| :--- | :--- |
+| Mandatory startup scan of agent rules | `skim --lines agents/` (complete, never filtered or ranked) |
+| Scope concepts/modules before reading | `skim --grep '<ERE>' <paths...>` (`-F` literal, `-i` case-insensitive) |
+| Read a specific doc section or range | `skim read <doc> [heading\|line\|start-end]` |
+| Find statements inside elided bodies | `skim --grep '<ERE>' --body <paths...>` (prints enclosing `Type.method`) |
+| Orient in an unfamiliar subtree | `skim --map <dir>` (`--map-budget <tokens>`, `--deps <path>` for forward deps) |
+| Learn a core API with doc comments | `skim --docs --lines <file>` |
+| Find all uses of a symbol before rename | `skim --referrers <NAME> <dir>` (`--text` includes comments/strings; tags `[definition]`) |
+| Tree or doc skeleton at a glance | `skim --lines <dir>` or `skim <pkg>/DESIGN.md` |
+| Check doc/comment budgets | `skim --check -q` (prints only failures + exact lines to add/cut) |
+
+**Know what `skim` does not do:**
+- Bodies are elided in normal/skeleton mode (use `--grep --body`, then read).
+- References (`--map`, `--referrers`) are lexical, not type-resolved, and do not
+  resolve inheritance -- verify hints before acting.
+- Markdown body prose is invisible to `--grep` and `--body` (only headings and
+  blockquotes are in a markdown skeleton); use `git grep`/`rg` for prose sweeps.
+
+---
+
+## 3. Writing Skim-Readable As-Built Design Docs
+
+Place each module's design doc in one predictable home (`<pkg>/DESIGN.md`) and
+cross-cutting docs at a shared top-level path (`docs/<TOPIC>.md` or
+`<root>/<TOPIC>.md`).
+
+### Skeleton and Blockquote Contract
+- **Status line up top**: `**Implemented.**`, `**Design only.**`, etc.
+- **Key-point blockquotes**: Put a 1-3 line blockquote directly under `# Title`
+  (thesis + status) and under every `## Section` (that section's decisive
+  contract). `skim <doc>` prints only headings and quotes, so the quotes must
+  read as the complete argument without opening the body.
+  - Synthesize the section; do not copy-paste its first sentence.
+  - Leave empty/`None.` sections unquoted.
+  - Quote `###` subsections only when they carry an independent decision.
+- **Fixed section order** across sibling modules (e.g., Status -> Architecture /
+  Layout -> Public API / Contracts -> Data / State -> Edge Cases -> Verification
+  -> Open Questions) so a reader who knows one doc can navigate any other.
+
+### Contract, Not Narration
+- **Name constants, never restate literals**: Reference `` `Config.MAX_BATCH` ``
+  or a derivation formula instead of copying `256`. Code is the source of truth
+  if a doc disagrees.
+- **State reuse first, then delta**: Name shared primitives before describing
+  what this module adds or overrides.
+- **Sketch, not a second implementation**: Enough to orient and enforce
+  contracts; never duplicate control flow line-by-line.
+- **Point to code by symbol name, never line number**: `Router.dispatch()`
+  survives edits; `router.rs:412` rots immediately.
+- **Reference sets by rule (plus exceptions) or by name list, never by count**:
+  "Every handler with persistence uses `Store`; `health` is exempt" survives
+  additions; "8 of 9 handlers" breaks on the next PR.
+- **Describe the steady state, not the edit**: Present tense only. No diff
+  narration (`What landed`, `Wave 2`, `shipped first`, `now`, `is gone`).
+  Chronology belongs in git history.
+- **Rollouts are temporary checklists**: Track an active multi-step rollout with
+  `- [ ]` items. When finished, fold enduring edge cases into steady-state
+  prose, collapse the rollout into one status sentence, and **delete** the
+  checklist (never leave `- [x]` graveyards).
+- **Every backticked path must resolve** relative to the repo root or doc
+  directory.
+
+---
+
+## 4. Deferring Doc Updates: The Pre-Fold Finishing Pass
+
+Avoid doc churn during rapid iteration by decoupling implementation from doc
+maintenance:
+
+1. **Iterate fast in a branch/worktree**: Change code and targeted tests freely
+   without re-flowing `DESIGN.md` on every intermediate tweak.
+2. **Run one finishing pass right before merging/folding to `main`**:
+   - **Update module & cross-cutting docs** to match the solidified code in
+     steady-state present tense; remove completed rollout checklists.
+   - **Prove every deletion**: If the branch deletes a doc because "A migrated
+     to B", treat that as an unverified claim:
+     - Search for live references to A (`skim --referrers`, `rg`).
+     - Open B and verify it actually carries A's full contract and edge cases
+       (no "see removed doc", no dropped detail).
+   - **Run the mechanical gates** (`skim-gate.sh` / presubmit) and the full test
+     suite on the final merge tree before updating `main`.
+
+---
+
+## 5. Slim `AGENTS.md` via Trigger-Activated `agents/`
+
+Replace monolithic `AGENTS.md` files with a two-tier routed manual:
+
+1. **Tiny bootstrap `AGENTS.md` (<= 50 lines)**:
+   - Rule 1: First tool call must run `skim --lines agents/` completely (never
+     filtered, grepped, or ranked).
+   - Rule 2: Read every doc with `> Read: Always.` in full.
+   - Rule 3: Match the task and every intended action against `> Read: Before ...`
+     triggers and `##` section quotes; read every matching doc (and its
+     prerequisites) in full before acting. Uncertainty requires reading.
+     Specifying a governed action carries the same obligation as performing it.
+   - Rule 4: Re-select before any scope change or if the outline leaves context.
+2. **Self-routing `agents/*.md` runbooks**:
+   - Exactly one `# Title`, immediately followed by `> Read: Always.` or
+     `> Read: Before <concrete actions>.` naming triggers, prohibitions,
+     exceptions, and prerequisite paths.
+   - Every `## Section` immediately followed by a non-empty key-point quote.
+   - Domain contracts stay in their canonical homes beside the code; `agents/`
+     owns operating procedures and routes to those contracts.
+3. **Mechanical routing budget**:
+   - Cap the complete rendered `skim --lines agents/` output (e.g., 350 lines)
+     so startup discovery stays cheap.
+   - Measure `AGENTS.md` against the **rendered outline** (not the full runbook
+     bodies!) using `skim --check --against /<tmp-outline> AGENTS.md` with
+     `relation = "sqrt"`, `band = [1.0, 3.0]`.
+
+---
+
+## 6. Configuring `.skim.toml` and Presubmit Gates
+
+Use `.skim.toml` at the repository root to bound both documentation size and
+source-file comment ratio:
+
+- **Per-module design docs (`relation = "sqrt"`, default)**: Sub-linear growth
+  (`doc_lines / sqrt(source_nonblank)`), typically `band = [4.0, 15.0]`. Catches
+  both under-documented modules and bloated narration.
+- **Cross-cutting platform/reference docs (`relation = "linear"`,
+  `aggregate = true`)**: Pooled linear ratio across all platform docs vs. core
+  code, typically `band = [0.3, 0.8]`.
+- **Bootstrap index (`AGENTS.md`)**: `source = []`, `relation = "sqrt"`,
+  `band = [1.0, 3.0]` -- checked via `--against` with a fresh `skim --lines
+  agents/` snapshot.
+- **Exemptions**: Set `source = []` for design-only proposals, operator READMEs,
+  or directories documented elsewhere.
+- **Comment ceiling (`comment_max`)**: Default `0.5` (or `0.6` if an
+  auto-formatter wraps docstrings aggressively). Enforces "constraints live in
+  types, code, and checks, not comments".
+
+### Wiring the Portable Gate
+
+Copy [skim-gate.sh](./scripts/skim-gate.sh) into the target repo (e.g.,
+`scripts/skim-gate.sh`), adapt any paths via env vars, and invoke it from
+`.git/hooks/pre-commit` and CI:
+
+```sh
+# Hard gate (presubmit / CI / pre-commit):
+./scripts/skim-gate.sh
+
+# Informational pre-commit skeleton review for staged/named markdown files:
+./scripts/skim-gate.sh --review
+```
+
+What `skim-gate.sh` enforces:
+1. `AGENTS_CAP`: `AGENTS.md` <= 50 lines (configurable via `AGENTS_MAX_LINES`).
+2. `AGENT_DOCS`: Every `agents/*.md` has one `#` title, a `Read: Always.` or
+   `Read: Before ...` quote, and a non-empty quote under every `##` (ignoring
+   fenced code blocks).
+3. `OUTLINE_CAP` + index-of-index: `skim --lines agents/` succeeds, is non-empty,
+   stays within `OUTLINE_CAP` (default 350 lines), and `AGENTS.md` passes
+   `skim --check --against` against that rendered outline.
+4. Whole-tree `skim --check --quiet` against `.skim.toml`.
+5. `DOC_REFS`: Every backticked `.md` path in docs resolves on disk.
+6. `doc-health`: Hard fail on completed `- [x]` checkboxes; warning on
+   migration-voice phrases (`What landed`, `Rollout`, `Wave N`, `shipped first`).
+7. `--review`: Prints `skim <doc>` for changed markdown files and flags any
+   `#`/`##` heading missing a key-point quote (informational, never fails).
+
+---
+
+## 7. Bootstrapping a New or Existing Repository
+
+When asked to adopt this workflow in a repository:
+
+1. Check `command -v skim` and inspect the repo layout (`git ls-files`, existing
+   `AGENTS.md`, `docs/`, `.git/hooks/`).
+2. Create `.skim.toml` from [templates.md](./references/templates.md), matching
+   the repo's language extensions and directory layout.
+3. Run `skim --check` to see baseline ratios and tune `band` / `comment_max` /
+   `source = []` exemptions honestly (never weaken guardrails just to hide real
+   bloat; tighten as docs/comments are cleaned up).
+4. Split any existing monolithic `AGENTS.md` into `agents/*.md` with
+   `Read: Always.` / `Read: Before ...` triggers and replace `AGENTS.md` with
+   the compact bootstrap.
+5. Add [skim-gate.sh](./scripts/skim-gate.sh) to the repo and wire it into
+   presubmit / CI / pre-commit (with `--review` as the informational final step).
+6. Validate by running `./scripts/skim-gate.sh` and `skim --lines agents/` and
+   confirming exit code 0 and a clean, readable startup outline.

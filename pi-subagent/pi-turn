@@ -1,0 +1,40 @@
+#!/bin/bash
+# pi-turn - run one turn of a pi subagent session; print only its final assistant text.
+# usage: pi-turn [-t thinking] [-T timeout_s] [-m model] [-r rules_file|none] [-f prompt_file] <session-id> <cwd> [prompt...]
+# Same session-id continues the session. Exit: 0 ok, 124 timeout, 65 no text, 1 bad cwd, other = pi failure.
+# The prompt is the arguments, or the file given with -f (read before the cd, so a relative path is the caller's).
+# -r: standing rules appended to pi's system prompt, default lane-rules.md next to this script; none = no rules.
+# Pass the same rules file on every turn of a session: a changed or dropped file is patched in mid-session
+# and costs that turn its prompt cache. Keep it free of per-lane text.
+# Event log of the turn (streaming message_update deltas dropped): /tmp/pi-sessions/<session-id>.last.jsonl ;
+# stderr: .last.err; final text: .out. Watch or wait on a running turn with pi-await. A usage line
+# (turns, tokens, cost, wall time) goes to stderr at the end.
+# --no-extensions: no pi-subagents tools in a lane, so it cannot start nested subagents.
+# Default timeout 3600 s: a real lane runs 8-40 min; pass -T for longer.
+here=$(cd "$(dirname "$0")" && pwd)
+think=${PI_THINKING:-high}; tmo=${PI_TURN_TIMEOUT:-3600}; model=${PI_MODEL_ID:-deepseek/deepseek-flash}
+rules=$here/lane-rules.md; pfile=
+while getopts t:T:m:r:f: o; do case $o in t) think=$OPTARG;; T) tmo=$OPTARG;; m) model=$OPTARG;; r) rules=$OPTARG;; f) pfile=$OPTARG;; *) exit 2;; esac; done
+shift $((OPTIND-1))
+sid=${1:?session-id}; cwd=${2:?cwd}; shift 2
+if [ -n "$pfile" ]; then prompt=$(<"$pfile") || exit 2; else prompt="$*"; fi
+[ -n "$prompt" ] || { echo "pi-turn: empty prompt" >&2; exit 2; }
+extra=(); if [ "$rules" != none ]; then rules=$(realpath "$rules") || exit 2; extra=(--append-system-prompt "$rules"); fi
+dir=/tmp/pi-sessions; mkdir -p "$dir"
+# pi-await and pi-peek read these: .pid marks a running turn, .rc its exit code, .await its print cursor.
+# Written before the cd so a bad cwd still ends the turn with an exit code.
+rm -f "$dir/$sid.rc" "$dir/$sid.await" "$dir/$sid.out"; echo $$ >"$dir/$sid.pid"
+cd "$cwd" || { echo "pi-turn: cannot cd to $cwd" >&2; echo 1 >"$dir/$sid.rc"; exit 1; }
+# </dev/null is mandatory: pi -p otherwise blocks until stdin EOF. -- keeps a prompt starting with - a prompt.
+timeout "$tmo" pi -p --mode json --session-id "$sid" --session-dir "$dir" --no-context-files --no-extensions --offline \
+  --model "$model" --thinking "$think" "${extra[@]}" -- "$prompt" </dev/null 2>"$dir/$sid.last.err" \
+  | grep --line-buffered -v '"type":"message_update"' >"$dir/$sid.last.jsonl"
+rc=${PIPESTATUS[0]}
+# final assistant message's text blocks only (no thinking, no tool calls)
+jq -Rrs '[split("\n")[] | fromjson? | select(.type=="message_end" and .message.role=="assistant")] | last | [.message.content[]? | select(.type=="text") | .text] | join("\n")' "$dir/$sid.last.jsonl" 2>/dev/null | tee "$dir/$sid.out"
+# pi exits 0 with empty output on an unknown model id ("Using custom model id" warning): treat as failure
+if [ $rc -eq 0 ] && ! jq -Rrs 'any(split("\n")[]; (fromjson? // {}) | .type=="message_end" and .message.role=="assistant" and ([.message.content[]? | select(.type=="text")] | length > 0))' "$dir/$sid.last.jsonl" 2>/dev/null | grep -q true; then rc=65; fi
+echo $rc >"$dir/$sid.rc"
+echo "[pi-turn: $sid $(( SECONDS / 60 ))m$(( SECONDS % 60 ))s; $("$here/pi-peek" -n 0 "$sid" | head -1)]" >&2
+[ $rc -ne 0 ] && echo "[pi-turn: exit $rc; see $dir/$sid.last.err]" >&2
+exit $rc

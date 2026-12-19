@@ -1,0 +1,33 @@
+#!/bin/bash
+# pi-clean - remove finished lane worktrees, or prune old pi session files.
+# usage: pi-clean [-f] <lane>...      remove /worktree/<lane> and its branch <lane>
+#        pi-clean -s days [-y]        list (with -y delete) /tmp/pi-sessions files untouched for <days> days
+# A lane is refused while its turn runs, while it has uncommitted files, or while its branch has commits
+# whose changes are not on main (git cherry); -f overrides the last two. A lane's .bazel-out is read-only,
+# so plain `git worktree remove` fails half-way; this does chmod, rm, prune, branch -D.
+force=0; days=; yes=0; dir=/tmp/pi-sessions
+while getopts fs:y o; do case $o in f) force=1;; s) days=$OPTARG;; y) yes=1;; *) exit 2;; esac; done
+shift $((OPTIND-1))
+if [ -n "$days" ]; then
+  files=$(find "$dir" -maxdepth 1 -type f -mtime +"$days")
+  [ -n "$files" ] || { echo "nothing older than $days days"; exit 0; }
+  echo "$(wc -l <<<"$files") files, $(du -ch $files | tail -1 | cut -f1), untouched for $days+ days"
+  [ $yes -eq 1 ] && { rm -f $files; echo deleted; } || echo "dry run; add -y to delete"
+  exit 0
+fi
+[ $# -gt 0 ] || { echo "usage: pi-clean [-f] <lane>... | pi-clean -s days [-y]" >&2; exit 2; }
+rc=0
+for lane in "$@"; do
+  wt=/worktree/$lane
+  [ -d "$wt" ] || { echo "$lane: no worktree at $wt" >&2; rc=1; continue; }
+  if [ -f "$dir/$lane.pid" ] && [ ! -f "$dir/$lane.rc" ] && grep -qa pi-turn "/proc/$(<"$dir/$lane.pid")/cmdline" 2>/dev/null; then
+    echo "$lane: turn still running; stop it first (pi-await -k $lane)" >&2; rc=1; continue; fi
+  repo=$(cd "$wt" && cd "$(git rev-parse --git-common-dir)/.." && pwd)
+  dirty=$(git -C "$wt" status --porcelain | wc -l)
+  unmerged=$(git -C "$wt" cherry main HEAD 2>/dev/null | grep -c '^+')
+  if [ $force -eq 0 ] && [ $(( dirty + unmerged )) -gt 0 ]; then
+    echo "$lane: $dirty uncommitted files, $unmerged commits not on main; -f to remove anyway" >&2; rc=1; continue; fi
+  chmod -R u+w "$wt" && rm -rf "$wt" && git -C "$repo" worktree prune && git -C "$repo" branch -D "$lane" >/dev/null 2>&1
+  echo "$lane: removed"
+done
+exit $rc

@@ -1,0 +1,52 @@
+#!/bin/bash
+# pi-await - wait on a pi-turn turn, up to a timeout, and print what the model said since the last pi-await.
+# usage: pi-await [-T timeout_s] [-a] [-x] [-k] <session-id>
+# Returns when the turn ends or -T expires (default 900), whichever is first, and prints in one burst each
+# new model turn's text since the last pi-await (never thinking) and, unless -x, one line per tool call;
+# -a reprints the whole turn from its start. Watching: run it with run_in_background (one notification
+# when it returns); on exit 75 (still running) launch it again for another window.
+# The print cursor is shared, so run one pi-await per session at a time (use pi-peek for a look).
+# -k stops the turn first (kills pi under that pi-turn only; resume with another pi-turn on the
+# same session id). Never pkill -f on the session id: the pattern matches the caller's own shell.
+# Last line is a status line (pi-peek's summary). Exit: the turn's pi-turn exit code once it has ended
+# (0 ok, 124 timeout, 65 no text, 143 pi killed), 75 still running at timeout, 137 pi-turn itself is gone
+# with no exit code (killed), 1 no turn for that session id.
+tmo=900; all=0; tools=1; kill=0
+while getopts T:axk o; do case $o in T) tmo=$OPTARG;; a) all=1;; x) tools=0;; k) kill=1;; *) exit 2;; esac; done
+shift $((OPTIND-1))
+sid=${1:?session-id}; dir=/tmp/pi-sessions; here=$(cd "$(dirname "$0")" && pwd)
+log=$dir/$sid.last.jsonl; pidf=$dir/$sid.pid; rcf=$dir/$sid.rc; cur=$dir/$sid.await
+end=$(( SECONDS + tmo ))
+# A turn launched just before this call may not have written its pid file yet.
+while [ ! -f "$pidf" ] && [ $SECONDS -lt $end ]; do sleep 1; done
+[ -f "$pidf" ] || { echo "no pi-turn started for $sid ($pidf)" >&2; exit 1; }
+pid=$(<"$pidf")
+alive() { [ -f "$rcf" ] && return 1; grep -qa pi-turn "/proc/$pid/cmdline" 2>/dev/null; }
+# Kill pi-turn's descendants (timeout, pi, grep), not pi-turn: it then records exit 143 or 124.
+tree() { local c; for c in $(pgrep -P "$1"); do tree "$c"; echo "$c"; done; }
+[ $kill -eq 1 ] && alive && { kids=$(tree "$pid"); [ -n "$kids" ] && kill $kids 2>/dev/null; }
+
+# Print assistant messages from the cursor on, from one snapshot of the log so the cursor matches
+# what was printed; the cursor counts assistant message_end events. -a starts the first print at 0.
+snap=$(mktemp); trap 'rm -f "$snap"' EXIT
+emit() {
+  local from=0; [ $all -eq 0 ] && [ -f "$cur" ] && from=$(<"$cur"); all=0
+  [ -f "$log" ] && grep -v '"type":"message_update"' "$log" \
+    | jq -Rs '[split("\n")[] | fromjson? | select(.type=="message_end" and .message.role=="assistant") | .message]' >"$snap"
+  [ -s "$snap" ] || echo "[]" >"$snap"
+  jq -r --argjson from "$from" --argjson tools "$tools" '
+    to_entries[] | select(.key >= $from) | .key as $k | .value
+    | ([.content[]? | select(.type=="text") | .text] | join("\n") | select(length > 0) | "[\($k + 1)] " + .),
+      (if $tools == 1 then .content[]? | select(.type=="toolCall")
+         | "  \(.name) \(.arguments | if .command then .command elif .path then .path else tostring end | gsub("\n";" ") | .[0:120])"
+       else empty end)' "$snap" 2>/dev/null
+  jq length "$snap" 2>/dev/null >"$cur"
+}
+
+while alive && [ $SECONDS -lt $end ]; do sleep 2; done
+final=$(emit)
+status=$("$here/pi-peek" -n 0 "$sid" 2>/dev/null | head -1)
+[ -n "$final" ] && final+=$'\n'
+if [ -f "$rcf" ]; then rc=$(<"$rcf"); printf '%s' "$final"; echo "[pi-await: $sid ended, exit $rc; $status]"; exit "$rc"; fi
+if alive; then printf '%s' "$final"; echo "[pi-await: $sid still running after ${tmo}s; $status]"; exit 75; fi
+printf '%s' "$final"; echo "[pi-await: $sid pi-turn (pid $pid) gone with no exit code - killed; $status]"; exit 137

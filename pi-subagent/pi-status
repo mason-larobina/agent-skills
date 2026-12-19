@@ -1,0 +1,17 @@
+#!/bin/bash
+# pi-status - one line per pi-turn session: state and cost (pi-peek's summary), last write age, and for a
+# lane with a worktree at /worktree/<session-id>, commits ahead of main and uncommitted files.
+# usage: pi-status <session-id or prefix>...   (a prefix matches every session id starting with it)
+dir=/tmp/pi-sessions; here=$(cd "$(dirname "$0")" && pwd)
+[ $# -gt 0 ] || { echo "usage: pi-status <session-id or prefix>..." >&2; exit 2; }
+for p in "$@"; do
+  for log in "$dir/$p"*.last.jsonl; do
+    [ -f "$log" ] || { echo "$p: no session" >&2; continue; }
+    sid=$(basename "$log" .last.jsonl); wt=/worktree/$sid
+    line=$("$here/pi-peek" -n 0 "$sid" 2>/dev/null | head -1)
+    age=$(( $(date +%s) - $(stat -c %Y "$log") ))
+    git=
+    [ -d "$wt" ] && git="; $(git -C "$wt" rev-list --count main..HEAD 2>/dev/null) ahead of main, $(git -C "$wt" status --porcelain 2>/dev/null | wc -l) dirty"
+    echo "$sid: $line; quiet ${age}s$git"
+  done
+done
