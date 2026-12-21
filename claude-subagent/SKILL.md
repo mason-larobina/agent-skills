@@ -72,6 +72,8 @@ include all five sections:
 5. **Repo hygiene rules:** ASCII-only sources, no `unsafe`, no new deps, no
    LAN/Tailscale IPs, SSH paths, host nicknames, or secrets in tracked files.
    Edit files with the `Edit` tool (never write helper edit scripts to `/tmp`).
+   Scout with `skim` (`skim read`, `skim grep`, `skim refs`, `skim --lines`)
+   before `rg`/`cat`/`sed`/full-file reads on files over ~200 lines.
 
 ## CLI Invocation Recipe
 

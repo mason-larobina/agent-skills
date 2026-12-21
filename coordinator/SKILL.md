@@ -74,35 +74,60 @@ workstream and remaining count or rough ETA (for example:
 ## Model Roles, Backend Routing & Quota Fallback
 
 - **Recommended coordinator role:** Use a high-reasoning model (for example
-  `gemini-4-neon`) for open-ended design, triage, and spec locking.
-  `deepseek/deepseek-flash` is well-suited as a lane-driver executing an
-  already-locked spec. All circuit breakers below apply to **every** model.
-- **Sonnet quota lives in `/usr/sbin/claude`, never OpenRouter.** Never pass an
-  `openrouter/anthropic/claude-sonnet-*` model id for Sonnet lanes. Verify
-  quota with `claude auth status`.
+  `gemini-4-neon` or `gemini-helium`) for open-ended design, triage, and spec
+  locking. `deepseek/deepseek-flash` is well-suited as a lane-driver executing
+  an already-locked spec. All circuit breakers below apply to **every** model.
+- **Autonomous continuation (do not stall on obvious follow-ups):** Once a
+  workstream is claimed (`Owned: todo/<NN>`), proceed without asking the
+  operator through obvious in-scope steps needed to finish, verify, and land it:
+  - running scouts, bounded RT rounds, implementation slices, and fix-up loops,
+  - building, checking `readelf -l`, deploying/restarting the controller for
+    live verification of already-landed code (per `agents/deploy.md`),
+  - running road-test benchmarks, `/status` screenshots, and uncontended A/Bs,
+  - small parity/polish slices directly required to finish the active todo.
+  Only pause and ask the operator for:
+  1. a real unresolved `BLOCKER` contradiction after Checkpoint 1 R2 or Fix-Up
+     Loop 2,
+  2. destructive/irreversible actions or changes outside `Owned: todo/<NN>`
+     (session ownership fence),
+  3. genuine product/architecture ambiguity with non-obvious tradeoffs where
+     the spec and `agents/*.md` do not give a default.
+- **Backend preference order (burn paid subscription quota first):**
+  1. **Claude sub quota (`/usr/sbin/claude --model sonnet`)** -- preferred first
+     choice for delegated lanes (scouts, RT, implementation, fix-ups,
+     micro-fixes) while subscription quota is available.
+  2. **Antigravity Sonnet sub quota** -- second choice **when running inside
+     Antigravity (`agy`)**; skip this tier when running inside Pi.
+  3. **Pi `deepseek/deepseek-flash` (pay-per-use)** -- third choice / overflow
+     when subscription quotas hit rate or 5-hour limits, or when running large
+     parallel waves beyond them.
+- **Sonnet quota lives in `/usr/sbin/claude` (or `agy` native sub quota), never
+  OpenRouter.** Never pass an `openrouter/anthropic/claude-sonnet-*` model id
+  for Sonnet lanes. Verify Claude CLI quota with `claude auth status`.
 
 Read the subagent skill before invoking its wrapper scripts:
 
-- **Default workhorse (`deepseek/deepseek-flash`)**:
-  - ALL read-only scouts
-  - ALL Checkpoint 1 (Design) and Checkpoint 2 (Diff) Red-Team audits
-  - ALL mechanical rebase conflict resolutions and micro-fix passes
-  - ALL bounded Fix-Up Loops (15x-50x cheaper than Sonnet)
-  - Bounded Tier-1 implementation slices and lane-driver loops on locked specs
-- **Heavy initial Rust/C++/concurrency slices (`claude --model sonnet`)**:
+- **Preferred workhorse (`claude --model sonnet`)**:
   read `~/.gemini/config/skills/claude-subagent/SKILL.md` (`claude -p --model
   sonnet --effort medium --permission-mode bypassPermissions --output-format
-  json`).
+  json`). Use for implementation slices, scouts, RT audits, fix-up loops, and
+  rebase/micro-fix passes while paid quota is available.
   - **Pi harness rule:** Invoke `/usr/sbin/claude -p` directly via `bg_run`
     (`isAgent: true`), NEVER Pi's builtin `claude-code` / `claude-code-writer`
     adapters (`claude-code` has no tools; `claude-code-writer` lacks `Bash` and
     cannot read specs outside `cwd`).
-- **Automatic quota fallback:** If a Claude lane returns `is_error: true` or a
-  rate/5-hour limit error, do NOT stall or retry Claude:
-  1. `todo/bin/todo-ctl lane update <id> --backend deepseek --status running --note "Claude quota fallback"`
-  2. Immediately continue on the **same existing worktree** with
-     `deepseek/deepseek-flash`: inspect `git status`/`git diff`, finish the
-     remaining items in `todo/<NN>-*.md`, run
+- **Pay-per-use fallback / parallel overflow (`deepseek/deepseek-flash`)**:
+  - Use on Claude quota/5-hour limit errors, or when parallelizing beyond
+    Claude quota: scouts, Checkpoint 1/2 Red-Team audits, mechanical rebases,
+    micro-fixes, bounded fix-up loops, and locked-spec lane-driver loops.
+- **Automatic quota fallback:** If a Claude CLI lane returns `is_error: true`
+  or a rate/5-hour limit error, do NOT stall or retry Claude:
+  1. If running in Antigravity (`agy`) and Antigravity Sonnet sub quota is
+     available, fall back to Antigravity Sonnet first; otherwise (or when in
+     Pi), fall back to `deepseek/deepseek-flash`:
+     `todo/bin/todo-ctl lane update <id> --backend <agy-sonnet|deepseek> --status running --note "Claude quota fallback"`
+  2. Immediately continue on the **same existing worktree**: inspect
+     `git status`/`git diff`, finish the remaining items in `todo/<NN>-*.md`, run
      `mkdir -p /tmp/<id>-tmp && TMPDIR=/tmp/<id>-tmp ./scripts/presubmit.sh && rm -rf /tmp/<id>-tmp`,
      and end with `DONE` / `NEEDS_APPROVAL` / `BLOCKED`.
 
@@ -142,11 +167,14 @@ Dispatch narrow read-only `deepseek-flash` scouts (2-3 focused questions each,
 parallelized for independent subsystems, <= 100 lines output, claims tagged
 `checked` vs `inferred`). Every scouting brief must require:
 1. `HEAD` SHA inspected.
-2. Code map (`path:line` for relevant types, functions, call sites).
+2. Code map built with `skim --lines` / `skim read` / `skim grep` (`path:line`
+   for relevant types, functions, call sites; use `skim` before `rg`, `cat`,
+   `sed`, or full-file reads on files over ~200 lines).
 3. Current behavior.
-4. Blast radius & `rg`-backed compile-ripple inventory (struct-literal
-   constructors and exhaustive `match` sites including `*_tests.rs`, `sim.rs`,
-   `testkit.rs`, `cli/*_tests.rs`).
+4. Blast radius & compile-ripple inventory: run `skim refs <SYMBOL> src/` first
+   (and `skim grep` for structural patterns), then `rg` to confirm
+   struct-literal constructors and exhaustive `match` sites including
+   `*_tests.rs`, `sim.rs`, `testkit.rs`, `cli/*_tests.rs`.
 5. Existing tests & exact gate commands.
 6. Open ambiguities requiring coordinator/operator ruling.
 
@@ -199,6 +227,7 @@ Save reusable reports via:
 **Micro-Fix Lane Brief Template** (use instead of editing code inline):
 ```text
 Worktree: /worktree/lane-<id> (stay strictly inside; never edit /workspace/todo).
+Scout first: use `skim read <file> [symbol|line]`, `skim grep`, `skim refs`, and `skim --lines` before `rg`/`cat`/`sed`/full-file reads (>200 lines).
 Exact change: <1-3 bullets with file::symbol and expected behavior>.
 Tests: <exact unit test name(s) to add/update; never weaken assertions>.
 Gate: mkdir -p /tmp/<id>-tmp && TMPDIR=/tmp/<id>-tmp ./scripts/presubmit.sh && rm -rf /tmp/<id>-tmp

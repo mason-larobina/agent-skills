@@ -53,20 +53,24 @@ files:
 | Goal | Command |
 | :--- | :--- |
 | Mandatory startup scan of agent rules | `skim --lines agents/` (complete, never filtered or ranked) |
-| Scope concepts/modules before reading | `skim --grep '<ERE>' <paths...>` (`-F` literal, `-i` case-insensitive) |
-| Read a specific doc section or range | `skim read <doc> [heading\|line\|start-end]` |
-| Find statements inside elided bodies | `skim --grep '<ERE>' --body <paths...>` (prints enclosing `Type.method`) |
-| Orient in an unfamiliar subtree | `skim --map <dir>` (`--map-budget <tokens>`, `--deps <path>` for forward deps) |
+| Jump to a section, symbol, or line range | `skim read <file> [selector...]` (no selector lists index) |
+| Search skeletons and source bodies | `skim grep '<ERE>' <paths...>` (`-F` literal, `-i` case-insensitive, `--skeleton` index-only, `--body` body-only, `--docs` doc comments) |
+| Orient in an unfamiliar subtree | `skim map <dir> --focus <path>` (`--budget <tokens>`, `--deps <path>` alias) |
 | Learn a core API with doc comments | `skim --docs --lines <file>` |
-| Find all uses of a symbol before rename | `skim --referrers <NAME> <dir>` (`--text` includes comments/strings; tags `[definition]`) |
+| Find all uses of a symbol before rename | `skim refs <NAME> <dir>` (`--text` includes comments/strings; tags `[definition]`) |
 | Tree or doc skeleton at a glance | `skim --lines <dir>` or `skim <pkg>/DESIGN.md` |
-| Check doc/comment budgets | `skim --check -q` (prints only failures + exact lines to add/cut) |
+| Check doc/comment budgets | `skim check -q` (prints only failures + exact lines to add/cut) |
 
 **Know what `skim` does not do:**
-- Bodies are elided in normal/skeleton mode (use `--grep --body`, then read).
-- References (`--map`, `--referrers`) are lexical, not type-resolved, and do not
-  resolve inheritance -- verify hints before acting.
-- Markdown body prose is invisible to `--grep` and `--body` (only headings and
+- Default `skim --lines` elides bodies; use `skim read <file> <symbol|line>` or
+  `skim grep` to inspect code inside bodies.
+- References (`skim map`, `skim refs`) are lexical, not type-resolved, and do
+  not resolve inheritance -- verify hints before acting.
+- `skim map` without `--focus` on large repos is dominated by tiny generic
+  helpers; pass `--focus <path>`.
+- `skim refs` is noisy on widely used types (many `(file scope)` entries);
+  use `skim grep` or narrow paths when output is large.
+- Markdown body prose is invisible to `skim grep` (only headings and
   blockquotes are in a markdown skeleton); use `git grep`/`rg` for prose sweeps.
 
 ---
@@ -127,7 +131,7 @@ maintenance:
      steady-state present tense; remove completed rollout checklists.
    - **Prove every deletion**: If the branch deletes a doc because "A migrated
      to B", treat that as an unverified claim:
-     - Search for live references to A (`skim --referrers`, `rg`).
+     - Search for live references to A (`skim refs`, `rg`).
      - Open B and verify it actually carries A's full contract and edge cases
        (no "see removed doc", no dropped detail).
    - **Run the mechanical gates** (`skim-gate.sh` / presubmit) and the full test
@@ -159,7 +163,7 @@ Replace monolithic `AGENTS.md` files with a two-tier routed manual:
    - Cap the complete rendered `skim --lines agents/` output (e.g., 350 lines)
      so startup discovery stays cheap.
    - Measure `AGENTS.md` against the **rendered outline** (not the full runbook
-     bodies!) using `skim --check --against /<tmp-outline> AGENTS.md` with
+     bodies!) using `skim check --against /<tmp-outline> AGENTS.md` with
      `relation = "sqrt"`, `band = [1.0, 3.0]`.
 
 ---
@@ -206,7 +210,7 @@ What `skim-gate.sh` enforces:
 3. `OUTLINE_CAP` + index-of-index: `skim --lines agents/` succeeds, is non-empty,
    stays within `OUTLINE_CAP` (default 350 lines), and `AGENTS.md` passes
    `skim --check --against` against that rendered outline.
-4. Whole-tree `skim --check --quiet` against `.skim.toml`.
+4. Whole-tree `skim check --quiet` against `.skim.toml`.
 5. `DOC_REFS`: Every backticked `.md` path in docs resolves on disk.
 6. `doc-health`: Hard fail on completed `- [x]` checkboxes; warning on
    migration-voice phrases (`What landed`, `Rollout`, `Wave N`, `shipped first`).
@@ -223,7 +227,7 @@ When asked to adopt this workflow in a repository:
    `AGENTS.md`, `docs/`, `.git/hooks/`).
 2. Create `.skim.toml` from [templates.md](./references/templates.md), matching
    the repo's language extensions and directory layout.
-3. Run `skim --check` to see baseline ratios and tune `band` / `comment_max` /
+3. Run `skim check` to see baseline ratios and tune `band` / `comment_max` /
    `source = []` exemptions honestly (never weaken guardrails just to hide real
    bloat; tighten as docs/comments are cleaned up).
 4. Split any existing monolithic `AGENTS.md` into `agents/*.md` with

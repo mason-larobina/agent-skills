@@ -3,7 +3,7 @@
 #
 # Usage:
 #   skim-gate.sh               # Hard gate: agents/ routing, AGENTS.md sqrt index,
-#                              # skim --check budgets, DOC_REFS, and doc-health.
+#                              # skim check budgets, DOC_REFS, and doc-health.
 #   skim-gate.sh --review [files...]
 #                              # Informational: print `skim <doc>` skeleton for
 #                              # staged (or named) markdown files + missing-quote notes.
@@ -21,6 +21,7 @@ AGENTS_DIR="${AGENTS_DIR-agents}"
 AGENTS_FILE="${AGENTS_FILE-AGENTS.md}"
 AGENTS_MAX_LINES="${AGENTS_MAX_LINES-50}"
 OUTLINE_CAP="${OUTLINE_CAP-350}"
+export DOC_REFS_EXCLUDE="${DOC_REFS_EXCLUDE-^docs/swarm/}"
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$ROOT"
@@ -145,12 +146,12 @@ if [ -n "$AGENTS_DIR" ] && [ -d "$AGENTS_DIR" ]; then
         exit 1
     fi
 
-    # 1b. AGENTS.md index-of-index check via `skim --check --against`
+    # 1b. AGENTS.md index-of-index check via `skim check --against`
     if [ -f "$AGENTS_FILE" ]; then
         outline_tmp="$(mktemp "$ROOT/.agent-index.XXXXXXXX.md")"
         printf '%s\n' "$outline" > "$outline_tmp"
         tmp_base="$(basename "$outline_tmp")"
-        if ! skim --check --quiet --against "/$tmp_base" "$AGENTS_FILE"; then
+        if ! skim check --quiet --against "/$tmp_base" "$AGENTS_FILE"; then
             failures=$((failures + 1))
         fi
         rm -f "$outline_tmp"
@@ -160,7 +161,7 @@ fi
 
 # 2. Whole-tree skim doc/comment budgets
 if [ -f ".skim.toml" ]; then
-    if ! skim --check --quiet; then
+    if ! skim check --quiet; then
         failures=$((failures + 1))
     fi
 fi
@@ -180,7 +181,11 @@ warnings = []
 
 def tracked_files() -> list[str]:
     try:
-        out = subprocess.check_output(["git", "ls-files"], cwd=root, text=True)
+        out = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            cwd=root,
+            text=True,
+        )
         return [p for p in out.splitlines() if p]
     except Exception:
         return [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()]
@@ -274,7 +279,7 @@ shipped = ("shipped first", "shipped second", "shipped third", "shipped fourth",
 what = ("What landed", "What gets deleted", "What changed in the")
 wave_re = re.compile(r"[Ww]ave [0-9]")
 
-design_docs = [p for p in md_files if p.endswith("/DESIGN.md") or p == "DESIGN.md"]
+design_docs = [p for p in md_files if p.endswith("/DESIGN.md") or p == "DESIGN.md" or p.startswith("docs/design/")]
 for p in design_docs:
     text = (root / p).read_text(encoding="utf-8", errors="replace")
     for i, line in unfenced_lines(text):
