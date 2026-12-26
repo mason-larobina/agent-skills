@@ -130,16 +130,15 @@ None.
 
 ---
 
-## 5. `.skim.toml` (Doc and Comment Budgets)
+## 5. `.skim.toml` (Four-Tier LOD Doc and Comment Budgets)
 
-Adjust globs, extensions, and bands to match the repository.
+Adjust extensions and bands to the repository. Calibrate every band with
+`skim check --json`; never copy a code band onto a doc-to-doc tier. Source
+entries are exact `/`-rooted files (no globs, `.`, or `..`) so the gate's exact
+partition and closure checks apply.
 
 ```toml
-# Documentation-budget contracts enforced by `skim --check`.
-# Paths in `doc` are relative to repo root.
-# Patterns in `source` are relative to each doc's directory unless prefixed
-# with `/` (repo-root relative).
-
+# LOD 3: root entrypoints.
 [[pair]]
 # Bootstrap index measured against a fresh `skim --lines agents/` outline
 # supplied by the gate script via `--against`.
@@ -149,26 +148,66 @@ band = [1.0, 3.0]
 relation = "sqrt"
 
 [[pair]]
-# Operator notes or design-only drafts with no tracked code beside them.
-doc = "docs/proposals/*/DESIGN.md"
+# README compresses the LOD 2 system docs (doc-to-doc sqrt, no comment keys).
+doc = "README.md"
+source = ["/docs/<system-a>.md", "/docs/<system-b>.md", "/docs/<overview>.md"]
+band = [2.0, 10.0]
+relation = "sqrt"
+
+# LOD 2: cross-cutting docs over explicit LOD 1 DESIGN.md lists.
+# ratio = doc_nonblank / sqrt(sum source_md_nonblank)
+[[pair]]
+doc = "docs/<system-a>.md"
+source = ["/src/<core>/DESIGN.md", "/src/<api>/DESIGN.md"]
+band = [8.0, 24.0]
+relation = "sqrt"
+
+[[pair]]
+# One doc covering every LOD 1 DESIGN.md guarantees hierarchy closure.
+doc = "docs/<overview>.md"
+source = [
+    "/src/DESIGN.md",
+    "/src/<core>/DESIGN.md",
+    "/src/<api>/DESIGN.md",
+]
+band = [1.5, 8.0]
+relation = "sqrt"
+
+# LOD 1: co-located design docs over exact prod files (exact partition:
+# every prod file in exactly one pair; no test/testkit files).
+[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/lib.rs", "/src/main.rs", "/src/config.rs"]
+band = [1.5, 8.0]
+relation = "sqrt"
+comment_max = 0.5
+
+[[pair]]
+doc = "src/<core>/DESIGN.md"
+source = ["/src/<core>/mod.rs", "/src/<core>/types.rs"]
+band = [1.5, 8.0]
+relation = "sqrt"
+comment_max = 0.5
+
+[[pair]]
+doc = "src/<api>/DESIGN.md"
+source = ["/src/<api>/mod.rs", "/src/<api>/routes.rs"]
+band = [1.5, 8.0]
+relation = "sqrt"
+comment_max = 0.5
+
+# Reference-only docs: explicit `source = []` entries, one per doc. Do NOT use a
+# broad `docs/*.md` catch-all once LOD 2 is wired.
+[[pair]]
+doc = "docs/<reference-a>.md"
 source = []
 
 [[pair]]
-# Cross-cutting platform/reference docs pooled linearly against core sources.
-doc = "docs/*.md"
-source = [
-    "/src/core/**/*.rs",
-]
-band = [0.3, 0.8]
-relation = "linear"
-aggregate = true
-comment_max = 0.5
+doc = "docs/<reference-b>.md"
+source = []
 
 [[pair]]
-# Per-module as-built design docs on the sub-linear sqrt curve.
-doc = "src/*/DESIGN.md"
-source = ["**/*.rs"]
-band = [4.0, 15.0]
-relation = "sqrt"
-comment_max = 0.5
+# Operator notes or design-only drafts with no tracked code beside them.
+doc = "docs/proposals/<name>/DESIGN.md"
+source = []
 ```

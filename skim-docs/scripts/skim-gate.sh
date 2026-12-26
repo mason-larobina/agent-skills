@@ -7,13 +7,26 @@
 #   skim-gate.sh --review [files...]
 #                              # Informational: print `skim <doc>` skeleton for
 #                              # staged (or named) markdown files + missing-quote notes.
+#   skim-gate.sh --self-test   # Hermetic fixtures for the exact-partition and
+#                              # hierarchy-closure check (temp git repos).
 #
 # Configuration via environment variables:
 #   AGENTS_DIR=agents          # Operating manual directory (set empty to skip)
 #   AGENTS_FILE=AGENTS.md      # Bootstrap file
 #   AGENTS_MAX_LINES=50        # Hard line cap on AGENTS_FILE
 #   OUTLINE_CAP=350            # Max rendered lines for `skim --lines $AGENTS_DIR/`
-#   DOC_REFS_EXCLUDE=""        # Optional regex of markdown paths to skip in DOC_REFS
+#   DOC_REFS_EXCLUDE_RE=""     # Optional regex of markdown paths to skip in DOC_REFS
+#                              # (e.g. '^docs/archive/'); DOC_REFS_EXCLUDE is an alias
+#   PROD_ROOTS_RE=...          # Regex of production source roots for the partition
+#                              # check (default ^(src|crates/[^/]+/src)/).
+#                              # Examples: Python ^src/ ; Go ^(cmd|internal|pkg)/
+#   PROD_EXTS="rs go py ts tsx js jsx java kt c cc cpp h hpp"
+#                              # Space-separated source extensions (no dots) that
+#                              # count as production source for the partition check
+#   SKIM_GATE_CLOSURE=1        # 1 (default) also requires every design doc to be listed by a
+#                              # markdown-sourced (LOD 2/3) pair; 0 opts out; only 0 or 1 accepted
+#   SKIM_GATE_ONLY=            # "partition" runs only the partition check (internal;
+#                              # used by --self-test)
 
 set -euo pipefail
 
@@ -21,10 +34,350 @@ AGENTS_DIR="${AGENTS_DIR-agents}"
 AGENTS_FILE="${AGENTS_FILE-AGENTS.md}"
 AGENTS_MAX_LINES="${AGENTS_MAX_LINES-50}"
 OUTLINE_CAP="${OUTLINE_CAP-350}"
-export DOC_REFS_EXCLUDE="${DOC_REFS_EXCLUDE-^docs/swarm/}"
+export DOC_REFS_EXCLUDE="${DOC_REFS_EXCLUDE_RE-${DOC_REFS_EXCLUDE-}}"
 
+usage() {
+    echo "usage: skim-gate.sh [--review [files...] | --self-test]" >&2
+}
+
+# Parse arguments before touching the working directory or running skim.
+MODE=gate
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --review)
+            MODE=review
+            for a in "${@:2}"; do
+                if [ "$a" = "--self-test" ]; then
+                    echo "skim-gate: --self-test cannot be combined with --review" >&2
+                    exit 2
+                fi
+            done
+            ;;
+        --self-test)
+            if [ "$#" -ne 1 ]; then
+                echo "skim-gate: --self-test takes no other arguments" >&2
+                usage
+                exit 2
+            fi
+            MODE=selftest
+            ;;
+        *)
+            echo "skim-gate: unknown argument: $1" >&2
+            usage
+            exit 2
+            ;;
+    esac
+fi
+
+SKIM_GATE_CLOSURE="${SKIM_GATE_CLOSURE:-1}"
+case "$SKIM_GATE_CLOSURE" in
+    0|1) ;;
+    *)
+        echo "skim-gate: SKIM_GATE_CLOSURE must be 0 or 1 (got '$SKIM_GATE_CLOSURE')" >&2
+        exit 2
+        ;;
+esac
+SKIM_GATE_ONLY="${SKIM_GATE_ONLY-}"
+case "$SKIM_GATE_ONLY" in
+    ""|partition) ;;
+    *)
+        echo "skim-gate: SKIM_GATE_ONLY must be empty or 'partition' (got '$SKIM_GATE_ONLY')" >&2
+        exit 2
+        ;;
+esac
+export SKIM_GATE_CLOSURE
+export PROD_ROOTS_RE="${PROD_ROOTS_RE-^(src|crates/[^/]+/src)/}"
+export PROD_EXTS="${PROD_EXTS-rs go py ts tsx js jsx java kt c cc cpp h hpp}"
+
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$ROOT"
+
+# --- Self-test mode ---
+if [ "$MODE" = "selftest" ]; then
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    st_fail=0
+    st_n=0
+
+    # new_repo <name>: clean fixture with one prod file, one doc, one LOD 1 pair.
+    new_repo() {
+        d="$tmp/$1"
+        mkdir -p "$d/src"
+        git -C "$d" init -q
+        : > "$d/src/a.rs"
+        : > "$d/src/DESIGN.md"
+        write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs"]'
+    }
+    write_toml() { printf '%s\n' "$2" > "$1/.skim.toml"; }
+
+    # expect <name> <closure> <want_rc> <want_pattern|-> : run in $d.
+    expect() {
+        st_n=$((st_n + 1))
+        git -C "$d" add -A >/dev/null 2>&1 || true
+        out="$(cd "$d" && SKIM_GATE_ONLY=partition SKIM_GATE_CLOSURE="$2" "$SELF" 2>&1)" && rc=0 || rc=$?
+        if [ "$rc" -ne "$3" ] || { [ "$4" != "-" ] && ! printf '%s\n' "$out" | grep -q -- "$4"; }; then
+            echo "self-test FAIL: $1 (rc=$rc, want rc=$3 pattern=$4)" >&2
+            printf '%s\n' "$out" >&2
+            st_fail=$((st_fail + 1))
+        fi
+    }
+    # untracked variant: skip git add so files stay untracked.
+    expect_untracked() {
+        st_n=$((st_n + 1))
+        out="$(cd "$d" && SKIM_GATE_ONLY=partition SKIM_GATE_CLOSURE="$2" "$SELF" 2>&1)" && rc=0 || rc=$?
+        if [ "$rc" -ne "$3" ] || { [ "$4" != "-" ] && ! printf '%s\n' "$out" | grep -q -- "$4"; }; then
+            echo "self-test FAIL: $1 (rc=$rc, want rc=$3 pattern=$4)" >&2
+            printf '%s\n' "$out" >&2
+            st_fail=$((st_fail + 1))
+        fi
+    }
+
+    # 1. clean partition
+    new_repo g1; expect "1 clean partition" 0 0 -
+    # 2. tracked orphan
+    new_repo g2; : > "$d/src/b.rs"; expect "2 tracked orphan" 0 1 "PARTITION: orphan"
+    # 3. untracked orphan
+    new_repo g3; git -C "$d" add -A; : > "$d/src/b.rs"
+    expect_untracked "3 untracked orphan" 0 1 "PARTITION: orphan"
+    # 4. untracked prod file listed in the toml
+    new_repo g4; git -C "$d" add -A; : > "$d/src/b.rs"
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs", "/src/b.rs"]'
+    expect_untracked "4 untracked listed" 0 0 -
+    # 5. duplicate across two pairs
+    new_repo g5; : > "$d/src/D2.md"
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs"]
+
+[[pair]]
+doc = "src/D2.md"
+source = ["/src/a.rs"]'
+    expect "5 duplicate" 0 1 "PARTITION: duplicate"
+    # 6. leaked test/testkit files
+    for t in src/tests.rs src/testkit.rs src/foo_tests.rs src/a/testkit/mod.rs; do
+        new_repo g6; mkdir -p "$d/$(dirname "$t")"; : > "$d/$t"
+        write_toml "$d" "[[pair]]
+doc = \"src/DESIGN.md\"
+source = [\"/src/a.rs\", \"/$t\"]"
+        expect "6 test file $t" 0 1 "PARTITION: test file"
+    done
+    # 7. dangling source
+    new_repo g7
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs", "/src/gone.rs"]'
+    expect "7 dangling" 0 1 "PARTITION: dangling"
+    # 8. invalid paths
+    for e in '"src/a.rs"' '"//x/a.rs"' '"/src/../src/a.rs"' '"/src/*.rs"'; do
+        new_repo g8
+        write_toml "$d" "[[pair]]
+doc = \"src/DESIGN.md\"
+source = [$e]"
+        expect "8 invalid source $e" 0 1 "PARTITION: invalid path"
+    done
+    new_repo g8d
+    write_toml "$d" '[[pair]]
+doc = "src/*.md"
+source = ["/src/a.rs"]'
+    expect "8 glob in doc" 0 1 "PARTITION: invalid path"
+    # 9. mixed source kinds
+    new_repo g9
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs", "/src/DESIGN.md"]'
+    expect "9 mixed kinds" 0 1 "PARTITION: mixed source kinds"
+    # 10. missing doc (LOD 1 and LOD 2/3)
+    new_repo g10a
+    write_toml "$d" '[[pair]]
+doc = "src/MISSING.md"
+source = ["/src/a.rs"]'
+    expect "10 missing doc LOD 1" 0 1 "PARTITION: missing doc"
+    new_repo g10b
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs"]
+
+[[pair]]
+doc = "docs/MISSING.md"
+source = ["/src/DESIGN.md"]'
+    expect "10 missing doc LOD 2" 0 1 "PARTITION: missing doc"
+    # 11. invalid knob values and flags exit 2
+    new_repo g11
+    st_n=$((st_n + 1))
+    rc=0; (cd "$d" && SKIM_GATE_ONLY=partition SKIM_GATE_CLOSURE=2 "$SELF" >/dev/null 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] || { echo "self-test FAIL: 11 closure=2 (rc=$rc)" >&2; st_fail=$((st_fail + 1)); }
+    st_n=$((st_n + 1))
+    rc=0; (cd "$d" && "$SELF" --selftest >/dev/null 2>&1) || rc=$?
+    [ "$rc" -eq 2 ] || { echo "self-test FAIL: 11 --selftest (rc=$rc)" >&2; st_fail=$((st_fail + 1)); }
+    # 12. staged closure
+    new_repo g12a
+    expect "12 closure off, orphan doc passes" 0 0 -
+    expect "12 closure on, orphan doc" 1 1 "CLOSURE: orphan"
+    new_repo g12b; mkdir -p "$d/docs"; : > "$d/docs/ROOT.md"
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs"]
+
+[[pair]]
+doc = "docs/ROOT.md"
+source = ["/src/DESIGN.md"]'
+    expect "12 closure on, covered doc" 1 0 -
+    new_repo g12c; mkdir -p "$d/docs"; : > "$d/docs/ROOT.md"
+    write_toml "$d" '[[pair]]
+doc = "src/DESIGN.md"
+source = ["/src/a.rs"]
+
+[[pair]]
+doc = "docs/ROOT.md"
+source = ["/src/DESIGN.md", "/src/GONE.md"]'
+    expect "12 dangling LOD 2 source (closure 0)" 0 1 "CLOSURE: dangling"
+    expect "12 dangling LOD 2 source (closure 1)" 1 1 "CLOSURE: dangling"
+    # 13. unset SKIM_GATE_CLOSURE defaults to 1 (orphan LOD 1 design doc fails)
+    new_repo g13
+    st_n=$((st_n + 1))
+    git -C "$d" add -A >/dev/null 2>&1 || true
+    out="$(cd "$d" && env -u SKIM_GATE_CLOSURE SKIM_GATE_ONLY=partition "$SELF" 2>&1)" && rc=0 || rc=$?
+    if [ "$rc" -ne 1 ] || ! printf '%s\n' "$out" | grep -q -- "CLOSURE: orphan"; then
+        echo "self-test FAIL: 13 unset closure default (rc=$rc, want rc=1 CLOSURE: orphan)" >&2
+        printf '%s\n' "$out" >&2
+        st_fail=$((st_fail + 1))
+    fi
+    st_n=$((st_n + 1))
+    out="$(cd "$d" && SKIM_GATE_CLOSURE=0 SKIM_GATE_ONLY=partition "$SELF" 2>&1)" && rc=0 || rc=$?
+    [ "$rc" -eq 0 ] || { echo "self-test FAIL: 13 explicit closure=0 opt-out (rc=$rc)" >&2; st_fail=$((st_fail + 1)); }
+
+    if [ "$st_fail" -ne 0 ]; then
+        echo "skim-gate self-test: ${st_fail} of ${st_n} checks failed" >&2
+        exit 1
+    fi
+    echo "skim-gate self-test: ok (${st_n} checks)"
+    exit 0
+fi
+# Step 3e: exact-partition and staged hierarchy-closure check over `.skim.toml`.
+run_partition() {
+    [ -f ".skim.toml" ] || return 0
+    python3 - "$ROOT" <<'PY'
+import os, re, subprocess, sys
+try:
+    import tomllib
+except ImportError:
+    print("skim-gate: Python >= 3.11 required for tomllib", file=sys.stderr)
+    sys.exit(1)
+
+root = sys.argv[1]
+closure = os.environ.get("SKIM_GATE_CLOSURE", "1") == "1"
+prod_re = re.compile(os.environ.get("PROD_ROOTS_RE", r"^(src|crates/[^/]+/src)/"))
+exts = tuple("." + e.lstrip(".") for e in os.environ.get("PROD_EXTS", "rs").split())
+errors = []
+
+try:
+    with open(os.path.join(root, ".skim.toml"), "rb") as f:
+        cfg = tomllib.load(f)
+except Exception as e:
+    print(f"PARTITION: cannot parse .skim.toml: {e}", file=sys.stderr)
+    sys.exit(1)
+
+def bad_entry(entry, is_source):
+    if any(c in entry for c in "*?["):
+        return True
+    if not is_source:
+        return False
+    if not entry.startswith("/") or entry.startswith("//"):
+        return True
+    return any(seg in (".", "..") for seg in entry[1:].split("/"))
+
+lod1 = []  # (doc, [normalized sources])
+lod2 = []
+for pair in cfg.get("pair", []):
+    doc = pair.get("doc", "")
+    src = pair.get("source", [])
+    if not src:
+        continue
+    if all(e.endswith(exts) for e in src):
+        kind = 1
+    elif all(e.endswith(".md") for e in src):
+        if doc.startswith("agents/"):
+            continue
+        kind = 2
+    else:
+        errors.append(f"PARTITION: mixed source kinds in {doc}")
+        continue
+    ok = True
+    if bad_entry(doc, False):
+        errors.append(f"PARTITION: invalid path in {doc}: {doc}")
+        ok = False
+    norm = []
+    for e in src:
+        if bad_entry(e, True):
+            errors.append(f"PARTITION: invalid path in {doc}: {e}")
+            ok = False
+        else:
+            norm.append(e[1:])
+    if ok and not os.path.isfile(os.path.join(root, doc)):
+        errors.append(f"PARTITION: missing doc {doc}")
+    if not ok:
+        continue
+    (lod1 if kind == 1 else lod2).append((doc, norm))
+
+def is_test(path):
+    base = path.rsplit("/", 1)[-1]
+    stem = base.rsplit(".", 1)[0]
+    return (stem in ("tests", "testkit", "conftest") or stem.endswith(("_tests", "_test", ".test", ".spec"))
+            or stem.startswith("test_") or "/tests/" in path or "/testkit/" in path
+            or "/__tests__/" in path)
+
+try:
+    out = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=root, text=True)
+except Exception as e:
+    print(f"PARTITION: git ls-files failed: {e}", file=sys.stderr)
+    sys.exit(1)
+prod = sorted({p for p in out.splitlines()
+               if p.endswith(exts) and prod_re.search(p)
+               and os.path.isfile(os.path.join(root, p)) and not is_test(p)})
+
+owners = {}
+for doc, files in lod1:
+    for f in files:
+        owners.setdefault(f, []).append(doc)
+        if is_test(f):
+            errors.append(f"PARTITION: test file {f} in {doc}")
+        if not os.path.isfile(os.path.join(root, f)):
+            errors.append(f"PARTITION: dangling source {f} in {doc}")
+for f in prod:
+    docs = owners.get(f, [])
+    if not docs:
+        errors.append(f"PARTITION: orphan prod file {f}")
+    elif len(docs) > 1:
+        errors.append(f"PARTITION: duplicate prod file {f} in {', '.join(docs)}")
+
+covered = set()
+for doc, files in lod2:
+    for f in files:
+        covered.add(f)
+        if not os.path.isfile(os.path.join(root, f)):
+            errors.append(f"CLOSURE: dangling doc {f} in {doc}")
+if closure:
+    for doc, _ in lod1:
+        if doc not in covered:
+            errors.append(f"CLOSURE: orphan design doc {doc}")
+
+for e in errors:
+    print(e, file=sys.stderr)
+sys.exit(1 if errors else 0)
+PY
+}
+
+if [ "$SKIM_GATE_ONLY" = "partition" ]; then
+    run_partition
+    exit $?
+fi
 
 if ! command -v skim >/dev/null 2>&1; then
     echo "skim-gate: skim not found on PATH - instruction discovery and doc budgets are mandatory" >&2
@@ -37,7 +390,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 # --- Informational skeleton review mode ---
-if [ "${1:-}" = "--review" ]; then
+if [ "$MODE" = "review" ]; then
     shift
     python3 - "$ROOT" "$AGENTS_DIR" "$@" <<'PY'
 import subprocess, sys
@@ -279,7 +632,7 @@ shipped = ("shipped first", "shipped second", "shipped third", "shipped fourth",
 what = ("What landed", "What gets deleted", "What changed in the")
 wave_re = re.compile(r"[Ww]ave [0-9]")
 
-design_docs = [p for p in md_files if p.endswith("/DESIGN.md") or p == "DESIGN.md" or p.startswith("docs/design/")]
+design_docs = [p for p in md_files if p.endswith("/DESIGN.md") or p == "DESIGN.md"]
 for p in design_docs:
     text = (root / p).read_text(encoding="utf-8", errors="replace")
     for i, line in unfenced_lines(text):
@@ -309,6 +662,11 @@ for e in hard_errors:
 sys.exit(1 if hard_errors else 0)
 PY
 then
+    failures=$((failures + 1))
+fi
+
+# 3e. Exact partition and hierarchy closure
+if ! run_partition; then
     failures=$((failures + 1))
 fi
 

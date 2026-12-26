@@ -14,6 +14,8 @@ BOILERPLATE_PREFIXES = (
     "<local-command",
     "<task-notification>",
     "<system-reminder>",
+    "<agent-message",
+    "Another Claude session sent a message:",
     "This session is being continued from a previous conversation",
     "# Design Contract:",
     "# Task:",
@@ -92,6 +94,9 @@ def is_boilerplate(txt: str) -> bool:
     return (
         txt.startswith(BOILERPLATE_PREFIXES)
         or "<tools-used-before-summary>" in txt[:400]
+        or "<agent-message" in txt[:400]
+        or "[Subagent hand-back]" in txt[:500]
+        or "5m /babysit-prs" in txt[:400]
         or "This session is being continued from a previous conversation" in txt[:300]
     )
 
